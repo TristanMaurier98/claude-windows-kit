@@ -10,7 +10,8 @@
   "preferredNotifChannel": "terminal_bell",
   "env": {
     "ENABLE_TOOL_SEARCH": "true",
-    "CLAUDE_CODE_USE_POWERSHELL_TOOL": "1"
+    "CLAUDE_CODE_USE_POWERSHELL_TOOL": "1",
+    "PYTHONUTF8": "1"
   },
   "permissions": {
     "allow": [

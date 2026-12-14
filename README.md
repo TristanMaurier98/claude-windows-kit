@@ -118,8 +118,9 @@ skills, ton `CLAUDE.md` et ton dossier `Claude` ne sont jamais touchés.
 powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.claude-kit\uninstall.ps1"
 ```
 
-Retire le kit, sa configuration WezTerm, ses skills et agents, et ses réglages dans `settings.json`
-(ou restaure ta sauvegarde d'avant le kit, au choix). Ton dossier `Claude`, ton `CLAUDE.md` et tes
+Retire le kit, sa configuration WezTerm, ses skills et agents, et ce qu'il a ajouté dans
+`settings.json` en y rétablissant tes valeurs d'avant le kit (modèle, status line…) ; tes propres
+permissions et hooks restent (ou restaure ta sauvegarde d'avant le kit, au choix). Ton dossier `Claude`, ton `CLAUDE.md` et tes
 propres skills restent. Les outils restent aussi ; le script affiche les commandes pour les retirer.
 
 ## Le cycle d'amélioration : `/ameliorer`

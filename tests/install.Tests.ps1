@@ -29,7 +29,9 @@ BeforeAll {
   "permissions": { "allow": ["Read", "Bash(py:*)"], "defaultMode": "default" },
   "statusLine": { "type": "command", "command": "powershell -NoProfile -ExecutionPolicy Bypass -File __KIT__/statusline/statusline.ps1" },
   "preferredNotifChannel": "terminal_bell",
-  "env": { "KIT_FLAG": "1" }
+  "model": "opus",
+  "env": { "KIT_FLAG": "1" },
+  "hooks": { "SessionStart": [ { "matcher": "startup", "hooks": [ { "type": "command", "command": "kit-hook" } ] } ] }
 }
 '@
         Write-Fixture (Join-Path $Root 'claude/CLAUDE.md.template') "# Modèle CLAUDE.md`n"
@@ -109,18 +111,44 @@ Describe 'Fusion des settings' {
         $json | Should -Match '"allow":\s*\['
     }
 
-    It 'retire à la désinstallation ce que le kit a posé, et garde ce que l''utilisateur a changé' {
-        $user = ConvertFrom-KitJson '{"model":"opus","permissions":{"allow":["WebSearch"]}}'
-        $kit = ConvertFrom-KitJson '{"theme":"dark","statusLine":{"type":"command"},"permissions":{"allow":["Read"],"defaultMode":"default"},"env":{"A":"1"}}'
+    It 'réunit les listes de hooks.<Événement> : le hook de l''utilisateur reste, celui du kit s''ajoute une fois' {
+        $user = ConvertFrom-KitJson '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"moi"}]}],"Stop":[{"hooks":[{"type":"command","command":"stop"}]}]}}'
+        $kit = ConvertFrom-KitJson '{"hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"kit"}]}],"Notification":[{"hooks":[]}]}}'
         $m = Merge-KitSetting -User $user -Kit $kit
-        # Relu depuis le JSON comme à la désinstallation (la fusion partage les objets du kit).
+        @($m.hooks.SessionStart | ForEach-Object { $_.hooks[0].command }) | Should -Be @('moi', 'kit')
+        $m.hooks.Stop[0].hooks[0].command | Should -Be 'stop'
+        @($m.hooks.Notification) | Should -HaveCount 1
+        # Relancer la fusion ne duplique rien (comparaison par contenu JSON).
+        $again = Merge-KitSetting -User (ConvertFrom-KitJson (ConvertTo-KitJson $m)) -Kit $kit
+        @($again.hooks.SessionStart) | Should -HaveCount 2
+    }
+
+    It 'note les valeurs remplacées et les ajouts, puis les défait sans toucher à ce qui existait avant' {
+        $user = ConvertFrom-KitJson '{"model":"sonnet","statusLine":{"type":"command","command":"mon-statut.sh"},"permissions":{"allow":["WebSearch","Read"]},"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"moi"}]}]}}'
+        $kit = ConvertFrom-KitJson '{"model":"opus","theme":"dark","statusLine":{"type":"command","command":"kit.ps1","padding":0},"permissions":{"allow":["Read","Grep"],"defaultMode":"default"},"env":{"A":"1"},"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"kit"}]}],"Notification":[{"hooks":[]}]}}'
+        $record = New-KitRecord
+        $m = Merge-KitSetting -User $user -Kit $kit -Record $record
+        $m.model | Should -Be 'opus'
+        $m.statusLine.command | Should -Be 'kit.ps1'
+        # Relu depuis le JSON comme à la désinstallation.
         $m = ConvertFrom-KitJson (ConvertTo-KitJson $m)
+        $record = ConvertFrom-KitJson (ConvertTo-KitJson $record)
+        $r = Undo-KitSetting -User $m -Record $record
+        (ConvertTo-KitJson $r) | Should -Be (ConvertTo-KitJson $user)
+    }
+
+    It 'à la désinstallation, garde une valeur que l''utilisateur a changée après le kit' {
+        $user = ConvertFrom-KitJson '{"model":"sonnet","permissions":{"allow":["WebSearch"]}}'
+        $kit = ConvertFrom-KitJson '{"model":"opus","permissions":{"allow":["Read"]},"env":{"A":"1"}}'
+        $record = New-KitRecord
+        $m = ConvertFrom-KitJson (ConvertTo-KitJson (Merge-KitSetting -User $user -Kit $kit -Record $record))
         $m.env.A = 'modifié'
-        $r = Remove-KitSetting -User $m -Kit $kit
-        @($r.Keys) | Should -Be @('model', 'permissions', 'env')
-        @($r.permissions.allow) | Should -Be @('WebSearch')
-        $r.permissions.Contains('defaultMode') | Should -BeFalse
+        $m.model = 'haiku'
+        $m.permissions.allow.Add('Bash(ls *)')
+        $r = Undo-KitSetting -User $m -Record (ConvertFrom-KitJson (ConvertTo-KitJson $record))
+        $r.model | Should -Be 'haiku'
         $r.env.A | Should -Be 'modifié'
+        @($r.permissions.allow) | Should -Be @('WebSearch', 'Bash(ls *)')
     }
 }
 
@@ -199,7 +227,8 @@ Describe 'install, update et uninstall pour de vrai dans un faux HOME (sans outi
         Write-Fixture (Join-Path $kitDir 'state/last-retro.txt') '2026-12-01'
         Write-Fixture (Join-Path $kitDir 'ancien-fichier.txt') 'x'
         # Des réglages et un skill à l'utilisateur.
-        Write-Fixture (Join-Path $script:Home2 '.claude/settings.json') '{"model":"opus","permissions":{"allow":["WebSearch","Read"]},"preferredNotifChannel":"auto"}'
+        $script:UserSettings = '{"model":"sonnet","statusLine":{"type":"command","command":"mon-statut.sh"},"permissions":{"allow":["WebSearch","Read"]},"preferredNotifChannel":"auto","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"mon-hook"}]}],"Stop":[{"hooks":[{"type":"command","command":"mon-stop"}]}]}}'
+        Write-Fixture (Join-Path $script:Home2 '.claude/settings.json') $script:UserSettings
         Write-Fixture (Join-Path $script:Home2 '.claude/skills/mon-skill/SKILL.md') 'à moi'
         $script:Env = @{ USERPROFILE = $script:Home2; CLAUDE_KIT_SOURCE = $script:Src; CLAUDE_KIT_SKIP_TOOLS = '1'; CLAUDE_KIT_NO_LAUNCH = '1'; CLAUDE_KIT_DRYRUN = $null }
         $script:First = Invoke-KitScript (Join-Path $script:Repo 'install.ps1') $script:Env
@@ -217,10 +246,17 @@ Describe 'install, update et uninstall pour de vrai dans un faux HOME (sans outi
         Join-Path $kitDir '.git' | Should -Not -Exist
     }
 
-    It 'pose .wezterm.lua qui charge la config du kit' {
-        $lua = [IO.File]::ReadAllText((Join-Path $script:Home2 '.wezterm.lua'))
-        $lua | Should -Match 'claude-windows-kit'
-        $lua | Should -Match 'dofile\(\[\[.*\.claude-kit/wezterm/wezterm\.lua\]\]\)'
+    It 'pose .wezterm.lua autonome : la config complète du kit, sans dofile vers un chemin du profil' {
+        $path = Join-Path $script:Home2 '.wezterm.lua'
+        $lua = [IO.File]::ReadAllText($path)
+        $lua | Should -Match '^-- claude-windows-kit'
+        $lua | Should -Not -Match 'dofile\(\[\['
+        $lua.EndsWith([IO.File]::ReadAllText((Join-Path $script:Repo 'wezterm/wezterm.lua'))) | Should -BeTrue
+        $luac = Get-Command luac -ErrorAction SilentlyContinue
+        if ($luac) {
+            & $luac.Source -p $path
+            $LASTEXITCODE | Should -Be 0
+        }
     }
 
     It 'fusionne settings.json et le sauvegarde' {
@@ -229,6 +265,10 @@ Describe 'install, update et uninstall pour de vrai dans un faux HOME (sans outi
         $s.preferredNotifChannel | Should -Be 'terminal_bell'
         @($s.permissions.allow) | Should -Be @('WebSearch', 'Read', 'Bash(py:*)')
         $s.statusLine.command | Should -Match '\.claude-kit/statusline/statusline\.ps1$'
+        # Les hooks de l'utilisateur restent, celui du kit s'ajoute.
+        @($s.hooks.SessionStart | ForEach-Object { $_.hooks[0].command }) | Should -Be @('mon-hook', 'kit-hook')
+        $s.hooks.Stop[0].hooks[0].command | Should -Be 'mon-stop'
+        Join-Path $script:Home2 '.claude-kit/state/kit-origine.json' | Should -Exist
         @(Get-ChildItem (Join-Path $script:Home2 '.claude') -Filter 'settings.json.bak-*') | Should -Not -BeNullOrEmpty
         Join-Path $script:Home2 '.claude-kit/state/kit-settings.json' | Should -Exist
         Join-Path $script:Home2 '.claude-kit/state/settings-backup-avant-kit.txt' | Should -Exist
@@ -265,6 +305,8 @@ Describe 'install, update et uninstall pour de vrai dans un faux HOME (sans outi
         [IO.File]::ReadAllText((Join-Path $script:Home2 '.claude-kit/state/settings-backup-avant-kit.txt')) | Should -Be $before
         $s = Get-Json (Join-Path $script:Home2 '.claude/settings.json')
         @($s.permissions.allow) | Should -Be @('WebSearch', 'Read', 'Bash(py:*)')
+        @($s.hooks.SessionStart) | Should -HaveCount 2
+        $s.model | Should -Be 'opus'
     }
 
     It 'uninstall.ps1 retire le kit et ses réglages, et garde le travail et les skills de l''utilisateur' {
@@ -278,9 +320,14 @@ Describe 'install, update et uninstall pour de vrai dans un faux HOME (sans outi
         Join-Path $script:Home2 '.claude/CLAUDE.md' | Should -Exist
         Join-Path $script:Home2 'Claude' | Should -Exist
         $s = Get-Json (Join-Path $script:Home2 '.claude/settings.json')
-        $s.model | Should -Be 'opus'
-        $s.Contains('statusLine') | Should -BeFalse
+        # Valeurs d'avant le kit rétablies, permissions et hooks d'avant le kit intacts.
+        $s.model | Should -Be 'sonnet'
+        $s.statusLine.command | Should -Be 'mon-statut.sh'
+        $s.preferredNotifChannel | Should -Be 'auto'
         $s.Contains('env') | Should -BeFalse
-        @($s.permissions.allow) | Should -Be @('WebSearch')
+        @($s.permissions.allow) | Should -Be @('WebSearch', 'Read')
+        @($s.hooks.SessionStart | ForEach-Object { $_.hooks[0].command }) | Should -Be @('mon-hook')
+        $s.hooks.Stop[0].hooks[0].command | Should -Be 'mon-stop'
+        (ConvertTo-KitJson $s) | Should -Be (ConvertTo-KitJson (ConvertFrom-KitJson $script:UserSettings))
     }
 }

@@ -1,6 +1,6 @@
 ---
 name: restitution-pptx
-description: Construit une restitution PowerPoint - storyline pyramide/SCQA, un message par slide, titres-messages - générée en python-pptx dans la charte de l'utilisateur, puis vérifiée par rendu en images.
+description: À utiliser pour toute création de présentation PowerPoint (restitution, deck, support de comité), de préférence au skill pptx générique, réservé à lire ou retoucher un fichier existant. Storyline pyramide/SCQA, un message par slide, titres-messages, générée en python-pptx dans la charte de l'utilisateur, puis vérifiée par rendu en images.
 argument-hint: "[sujet ou dossier d'analyse]"
 ---
 

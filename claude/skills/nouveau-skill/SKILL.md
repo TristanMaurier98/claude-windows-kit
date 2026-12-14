@@ -9,7 +9,7 @@ disable-model-invocation: true
 
 Tâche : $ARGUMENTS (si vide : la dernière tâche faite dans cette conversation).
 
-1. Lis la grille : `%USERPROFILE%\.claude-kit\analyse\agent-guide.md`.
+1. Lis la grille : `$HOME/.claude-kit/analyse/agent-guide.md`.
 2. Résume la tâche telle qu'elle s'est vraiment déroulée : entrées, étapes, outils utilisés,
    corrections que l'utilisateur a dû faire, format de sortie qui lui a convenu.
 3. Choisis **skill** ou **agent** (tableau « Agent ou skill ? » du guide), puis le modèle, l'effort

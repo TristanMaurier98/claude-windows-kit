@@ -10,8 +10,10 @@ le but est un démarrage léger, le reste chargé à la demande.
 
 - Toute question passe par l'outil **AskUserQuestion** (2 à 4 choix, réponses pré-remplies à
   partir de ce que tu as trouvé). Jamais de question en prose.
-- `KIT` = `%USERPROFILE%\.claude-kit` (résous le vrai chemin une fois, puis utilise-le tel quel).
-  `STATE` = `KIT\state` (crée-le s'il manque).
+- `KIT` = `$HOME/.claude-kit` et `STATE` = `KIT/state` (crée-le s'il manque). Dans une commande,
+  écris-les ainsi, entre guillemets doubles et en slashs avant : `"$HOME/.claude-kit/..."`
+  s'expand en Git Bash comme en PowerShell (jamais `%USERPROFILE%`, que ni l'un ni l'autre
+  n'expand). Pour Read et Write, résous le vrai chemin une fois.
 - Tu ne lis jamais le contenu des documents de travail ni les valeurs `env` de la config Desktop.
   Aucune donnée client (nom, chiffre) dans les fichiers que tu écris.
 - Avant d'écraser un fichier de `~/.claude`, copie-le en `<nom>.bak-<AAAAMMJJ>`.
@@ -26,33 +28,43 @@ quitte son PC.
 
 Puis AskUserQuestion « Ton historique claude.ai » :
 
-- **J'ai déjà le ZIP** : demande le chemin (ou laisse vide : le scan cherche seul le plus récent
-  ZIP d'export dans Téléchargements).
+- **J'ai déjà le ZIP** : demande le chemin (ou « je ne sais pas » : le scan cherche seul le plus
+  récent ZIP d'export dans Téléchargements, avec `-Export auto`).
 - **Je le demande maintenant** : explique : sur claude.ai, clic sur ses initiales en bas à
   gauche, puis **Paramètres**, **Confidentialité**, **Exporter les données** ; un email arrive
   (quelques minutes à quelques heures) avec un lien de téléchargement ; le ZIP atterrit dans
-  Téléchargements. On continue sans ; il pourra relancer plus tard avec
-  `Lis KIT\analyse\prompt.md et refais seulement les étapes 3, 4, 7 et 8 avec mon export.`
-- **Continuer sans** : on continue.
+  Téléchargements. On continue sans (`-Export none`) ; il pourra relancer plus tard avec
+  `Lis KIT/analyse/prompt.md et refais seulement les étapes 3, 4, 7 et 8 avec mon export.`
+- **Continuer sans** : on continue (`-Export none`).
 
-Enfin, demande-lui de taper `/context` puis Entrée (lui seul peut lancer cette commande) : c'est
-la mesure **avant**. Arrête ton tour ici.
+Enfin, dis-lui exactement : « Tape `/context` puis Entrée (toi seul peux lancer cette commande) :
+c'est la mesure avant. Quand le tableau s'affiche, envoie-moi le mot **continue** pour passer à
+la suite. » Arrête ton tour ici : l'étape 2 commence à la réception de « continue ».
 
 ## Étape 2 : mesure avant
 
 Dans la sortie de `/context`, note le total utilisé et les trois plus gros postes. Lance aussi
 l'estimation par fichier et garde son total :
-`py "%USERPROFILE%\.claude\skills\audit-tokens\scripts\mesurer_demarrage.py" --projet .`
+`py "$HOME/.claude/skills/audit-tokens/scripts/mesurer_demarrage.py" --projet .`
 
 ## Étape 3 : scan
 
-PowerShell (ou Bash, même commande), délai jusqu'à 3 minutes :
+PowerShell (ou Bash, même commande). Le scan peut durer plusieurs minutes (gros export, dossiers
+OneDrive) : lance l'outil avec son délai maximal (paramètre `timeout` à 600000, soit 10 minutes),
+ou en arrière-plan (`run_in_background`) et attends sa fin avant de lire le résultat.
+`-Export` vaut le chemin du ZIP (ou du dossier dézippé), `auto` (cherche seul dans
+Téléchargements) ou `none` (sans export) ; jamais une chaîne vide, que Windows PowerShell 5.1
+supprime de la ligne de commande.
 
 ```
-powershell -NoProfile -ExecutionPolicy Bypass -File "KIT\analyse\scan.ps1" -Export "<chemin du ZIP, vide, ou none>" -Out "STATE\scan.json"
+powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME/.claude-kit/analyse/scan.ps1" -Export "<chemin du ZIP, auto ou none>" -Out "$HOME/.claude-kit/state/scan.json"
 ```
 
-Puis lis `STATE\scan.json` (quelques Ko) : `export` (conversations, période, thèmes, mots-clés,
+`scan.json` est réécrit après chaque section : si la commande est coupée, lis-le quand même
+(`scan.complete` vaut `false`, les sections finies sont là) et dis en une ligne ce qui manque.
+Un très gros export est échantillonné (`export.sampled`, une note l'explique).
+
+Puis lis `STATE/scan.json` (quelques Ko) : `export` (conversations, période, thèmes, mots-clés,
 premières demandes tronquées, projets et leurs instructions), `desktop` (serveurs MCP,
 extensions), `folders` (extensions, dossiers actifs sur 6 mois, modèles PowerPoint), `software`
 (Office, Python, Power BI, Minitab…), `notes` (ce qui n'a pas pu être lu).
@@ -76,7 +88,7 @@ client, sans chiffre de client, sans citation de plus de 15 mots.
 
 ## Étape 5 : plugins en attente
 
-Si `STATE\pending-plugins.txt` existe (lignes `marketplace <owner/repo>` et
+Si `STATE/pending-plugins.txt` existe (lignes `marketplace <owner/repo>` et
 `plugin <nom@marketplace>` laissées par l'installation) : exécute dans l'ordre
 `claude plugin marketplace add <owner/repo>` puis `claude plugin install <nom@marketplace> --yes`,
 retire chaque ligne réussie, supprime le fichier s'il est vide, et dis-lui de taper
@@ -95,7 +107,7 @@ Pré-remplis les choix avec le scan et l'étape 4 ; « Autre » laisse toujours 
   ses missions et ses notes de coaching.
 
 Si une charte est choisie, lance un sous-agent (`model: sonnet`) qui rend en 10 lignes ses
-dispositions (`py "%USERPROFILE%\.claude\skills\restitution-pptx\scripts\generer_pptx.py" --dispositions "<charte>"`)
+dispositions (`py "$HOME/.claude/skills/restitution-pptx/scripts/generer_pptx.py" --dispositions "<charte>"`)
 et ses polices et couleurs de thème (python-pptx).
 
 ## Étape 7 : profil `~/.claude/CLAUDE.md`
@@ -118,7 +130,7 @@ ou dans un skill à **nom différent**.
 
 ## Étape 8 : agents sur mesure
 
-Lis `KIT\analyse\agent-guide.md`. À partir des tâches récurrentes (étapes 4 et 6), choisis 2 à 5
+Lis `KIT/analyse/agent-guide.md`. À partir des tâches récurrentes (étapes 4 et 6), choisis 2 à 5
 agents **qui n'existent pas déjà** (`analyste` et `challenger` sont fournis). Pour chacun : nom,
 rôle en une phrase, `model`, `effort`, `tools` (liste blanche minimale, pas de MCP). Propose-les
 par AskUserQuestion (choix multiples : un choix par agent, la description donne modèle, effort
@@ -154,7 +166,7 @@ Précise que `/context` dans une nouvelle session donnera le chiffre exact (le n
 
 ## Étape 11 : clore
 
-1. Écris la date du jour (`AAAA-MM-JJ`) dans `STATE\last-retro.txt`.
+1. Écris la date du jour (`AAAA-MM-JJ`) dans `STATE/last-retro.txt`.
 2. Termine par ce mini-guide (5 lignes, exemples adaptés à ses missions) :
 
 ```

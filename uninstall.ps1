@@ -2,13 +2,13 @@
 #   powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.claude-kit\uninstall.ps1"
 #
 # Retire : le dossier du kit (%USERPROFILE%\.claude-kit), %USERPROFILE%\.wezterm.lua, les skills et
-# agents copiés par le kit, les réglages du kit dans settings.json (ou restaure la sauvegarde d'avant
-# le kit, au choix), le raccourci Bureau, CLAUDE_CODE_GIT_BASH_PATH s'il a été posé par le kit.
+# agents copiés par le kit, les réglages du kit dans settings.json en rétablissant les valeurs d'avant
+# le kit (ou restaure la sauvegarde d'avant le kit, au choix), le raccourci Bureau, CLAUDE_CODE_GIT_BASH_PATH s'il a été posé par le kit.
 # Ne touche jamais : %USERPROFILE%\Claude (ton travail), tes propres skills et agents, CLAUDE.md,
 # ni les outils (Claude Code, Git, WezTerm, Python) : leurs commandes de désinstallation s'affichent.
 #
 #   -Oui                    ne demande pas de confirmation
-#   -Reglages Retirer       retire les réglages du kit (par défaut)
+#   -Reglages Retirer       retire ce que le kit a ajouté, rétablit ce qu'il a remplacé (par défaut)
 #   -Reglages Restaurer     restaure la sauvegarde de settings.json d'avant le kit
 #   -Reglages Garder        ne touche pas à settings.json
 # CLAUDE_KIT_DRYRUN=1 : affiche ce qui serait fait, sans rien modifier.
@@ -73,7 +73,8 @@ finally { $env:CLAUDE_KIT_NOMAIN = $savedNoMain }
 
 # ─── Réglages ──────────────────────────────────────────────────────────────
 Write-Step 'Réglages Claude Code (settings.json)'
-$kitSettingsPath = Join-Path $stateDir 'kit-settings.json'
+# Registre de la fusion : valeurs remplacées et entrées ajoutées par le kit (install.ps1).
+$record = Read-KitRecord (Join-Path $stateDir 'kit-origine.json')
 $beforeFile = Join-Path $stateDir 'settings-backup-avant-kit.txt'
 $beforeBackup = $null
 if (Test-Path -LiteralPath $beforeFile) {
@@ -88,7 +89,7 @@ else {
     if (-not $choice) {
         if ($Oui -or $dryRun) { $choice = 'Retirer' }
         else {
-            Write-Info '1. Retirer seulement les réglages ajoutés par le kit (conseillé)'
+            Write-Info "1. Retirer les réglages du kit et rétablir tes valeurs d'avant (conseillé)"
             if ($beforeBackup) { Write-Info "2. Restaurer la sauvegarde d'avant le kit ($beforeBackup)" }
             Write-Info '3. Ne pas toucher à settings.json'
             $n = Read-Host 'Ton choix (1)'
@@ -115,16 +116,15 @@ else {
         Copy-Item -LiteralPath $beforeBackup -Destination $settingsPath -Force
         Write-Info "Sauvegarde d'avant le kit restaurée (l'actuel est gardé dans $bak)."
     }
-    elseif (Test-Path -LiteralPath $kitSettingsPath) {
+    elseif ($null -ne $record) {
         Copy-Item -LiteralPath $settingsPath -Destination $bak -Force
         $user = ConvertFrom-KitJson (Read-KitTextFile $settingsPath)
-        $kit = ConvertFrom-KitJson (Read-KitTextFile $kitSettingsPath)
-        $clean = Remove-KitSetting -User $user -Kit $kit
+        $clean = Undo-KitSetting -User $user -Record $record
         Write-KitTextFile $settingsPath (ConvertTo-KitJson $clean)
-        Write-Info "Réglages du kit retirés (sauvegarde : $bak)."
+        Write-Info "Réglages du kit retirés, valeurs d'avant le kit rétablies (sauvegarde : $bak)."
     }
     else {
-        Write-Info 'Le kit ne sait pas quels réglages il a posés (state\kit-settings.json absent) : settings.json laissé tel quel.'
+        Write-Info 'Le kit ne sait pas quels réglages il a posés (state\kit-origine.json absent ou illisible) : settings.json laissé tel quel.'
     }
 }
 

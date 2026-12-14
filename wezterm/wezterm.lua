@@ -1,6 +1,8 @@
 -- Configuration WezTerm du kit Claude pour Windows (l'équivalent Ghostty + tmux du kit Mac).
--- Chargée par %USERPROFILE%\.wezterm.lua. Remplacée à chaque mise à jour du kit : tes réglages
--- personnels vont dans %USERPROFILE%\.claude-kit\state\wezterm-perso.lua (voir la fin du fichier).
+-- L'installateur la copie en entier dans %USERPROFILE%\.wezterm.lua (pas de dofile : le Lua de
+-- WezTerm ouvre les fichiers par fopen, fragile sur un profil accentué comme C:\Users\Hélène).
+-- Réécrite à chaque mise à jour du kit : tes réglages personnels vont dans
+-- %USERPROFILE%\.claude-kit\state\wezterm-perso.lua (voir la fin du fichier).
 --
 -- Raccourcis (aussi listés dans le README) :
 --   Ctrl+Maj+T        nouvel onglet Claude
@@ -36,10 +38,12 @@ local kit = join(home, '.claude-kit')
 local state = join(kit, 'state')
 local work = join(home, 'Claude')
 
+-- Ne fait jamais échouer la configuration : un chemin illisible (accent mal décodé, droits)
+-- compte comme absent.
 local function file_exists(p)
-  local f = io.open(p, 'r')
-  if f then
-    f:close()
+  local ok, f = pcall(io.open, p, 'r')
+  if ok and f then
+    pcall(f.close, f)
     return true
   end
   return false
@@ -261,15 +265,12 @@ config.mouse_bindings = {
   },
 }
 
--- Recharger aussi quand ce fichier change (il est chargé par dofile depuis ~/.wezterm.lua).
-wezterm.add_to_config_reload_watch_list(join(kit, 'wezterm', 'wezterm.lua'))
-
 -- ─── Réglages personnels (conservés par les mises à jour) ────────────────
 -- state\wezterm-perso.lua renvoie une fonction qui reçoit `config` et la modifie, par exemple :
 --   return function(config) config.font_size = 14 end
 local perso = join(state, 'wezterm-perso.lua')
 if file_exists(perso) then
-  wezterm.add_to_config_reload_watch_list(perso)
+  pcall(wezterm.add_to_config_reload_watch_list, perso)
   local ok, apply = pcall(dofile, perso)
   if ok and type(apply) == 'function' then
     local applied, err = pcall(apply, config)

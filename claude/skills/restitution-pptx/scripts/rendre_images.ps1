@@ -20,12 +20,30 @@ if (-not $OutDir) { $OutDir = Join-Path (Split-Path -Parent $Pptx) ('rendu-' + [
 if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Path $OutDir -Force | Out-Null }
 $OutDir = (Resolve-Path -LiteralPath $OutDir).Path
 
+# Ferme seulement ce que le script a ouvert, sans jamais enregistrer. PowerPoint est mono-instance :
+# s'il tournait avant (présentations de l'utilisateur ouvertes), New-Object rend cette même instance
+# et Quit() la fermerait ; on ne quitte donc que l'instance démarrée par le script.
+function Close-RenduPowerPoint($App, $Pres, [bool]$EtaitOuvert) {
+    if ($Pres) {
+        try { $Pres.Saved = -1 } catch { Write-Verbose 'Saved non modifiable' }  # msoTrue : rien à enregistrer
+        try { $Pres.Close() } catch { Write-Verbose ('fermeture : ' + $_.Exception.Message) }
+        try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($Pres) } catch { Write-Verbose 'pas un objet COM' }
+    }
+    if ($App) {
+        if (-not $EtaitOuvert) {
+            try { $App.Quit() } catch { Write-Verbose ('Quit : ' + $_.Exception.Message) }
+        }
+        try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($App) } catch { Write-Verbose 'pas un objet COM' }
+    }
+}
+
+$etaitOuvert = [bool](Get-Process -Name POWERPNT -ErrorAction SilentlyContinue)
 $app = $null
 try { $app = New-Object -ComObject PowerPoint.Application } catch { $app = $null }
 if ($app) {
     $pres = $null
     try {
-        # Open(FileName, ReadOnly, Untitled, WithWindow) : msoTrue = -1, msoFalse = 0.
+        # Open(FileName, ReadOnly, Untitled, WithWindow) : lecture seule, sans fenêtre (msoTrue = -1, msoFalse = 0).
         $pres = $app.Presentations.Open($Pptx, -1, 0, 0)
         $hauteur = [int]($Largeur * $pres.PageSetup.SlideHeight / $pres.PageSetup.SlideWidth)
         $i = 0
@@ -36,9 +54,7 @@ if ($app) {
         }
         Write-Output ('{0} slides rendues dans {1}' -f $i, $OutDir)
     } finally {
-        if ($pres) { $pres.Close() }
-        $app.Quit()
-        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($app)
+        Close-RenduPowerPoint $app $pres $etaitOuvert
     }
     exit 0
 }

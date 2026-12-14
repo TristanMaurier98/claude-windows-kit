@@ -80,4 +80,10 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    # Sous Windows, un pipe est en cp1252 : « ≥ » ou « → » feraient planter print().
+    for _flux in (sys.stdout, sys.stderr):
+        try:
+            _flux.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError):
+            pass
     sys.exit(main())

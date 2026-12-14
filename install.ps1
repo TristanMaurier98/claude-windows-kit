@@ -18,7 +18,8 @@
 
 $script:KitZipUrl = 'https://github.com/TristanMaurier98/claude-windows-kit/archive/refs/heads/main.zip'
 $script:ClaudeInstallerUrl = 'https://claude.ai/install.ps1'
-# Clés de settings dont les listes sont réunies (utilisateur + kit) au lieu d'être remplacées.
+# Clés de settings dont les listes sont réunies (utilisateur + kit) au lieu d'être remplacées ;
+# les listes de hooks.<Événement> le sont aussi (Test-KitUnionPath).
 $script:KitUnionPaths = @('permissions.allow', 'permissions.deny', 'permissions.ask')
 
 # ─── Affichage ────────────────────────────────────────────────────────────
@@ -433,15 +434,26 @@ function Enable-KitScript {
 
 # ─── WezTerm ──────────────────────────────────────────────────────────────
 
+# ~/.wezterm.lua reçoit la configuration complète du kit, sans `dofile` : le Lua de WezTerm ouvre
+# les fichiers par fopen (page de code ANSI), qui peut échouer sur un profil accentué
+# (C:\Users\Hélène) ; WezTerm lit lui-même ~/.wezterm.lua en Rust, sans ce risque.
+function Get-KitWezTermContent {
+    param([string]$SourceDir)
+    $kitLua = Join-KitPath $SourceDir 'wezterm' 'wezterm.lua'
+    if (-not (Test-Path -LiteralPath $kitLua)) { return $null }
+    $body = (Read-KitTextFile $kitLua).TrimStart([char]0xFEFF) -replace "`r`n", "`n"
+    return "-- claude-windows-kit : copie de .claude-kit\wezterm\wezterm.lua, réécrite à chaque mise à jour.`n" +
+    "-- Tes réglages personnels : %USERPROFILE%\.claude-kit\state\wezterm-perso.lua`n" + $body
+}
+
 function Install-KitWezTermConfig {
-    param($Context)
+    param($Context, [string]$SourceDir)
     Write-KitStep 'Configuration WezTerm'
     $target = Join-KitPath $Context.Home '.wezterm.lua'
-    $kitLua = (Join-KitPath $Context.KitDir 'wezterm' 'wezterm.lua') -replace '\\', '/'
-    $content = "-- claude-windows-kit : charge la configuration du kit (remplacée à chaque mise à jour).`n" +
-    "-- Tes réglages personnels : %USERPROFILE%\.claude-kit\state\wezterm-perso.lua`n" +
-    "return dofile([[$kitLua]])`n"
-    if ($Context.DryRun) { Write-KitDry "écrire $target (charge $kitLua)"; return }
+    if (-not $SourceDir) { Write-KitDry "écrire $target (copie de wezterm/wezterm.lua du kit)"; return }
+    $content = Get-KitWezTermContent $SourceDir
+    if ($null -eq $content) { Write-KitWarn 'wezterm/wezterm.lua absent du kit : étape sautée.'; return }
+    if ($Context.DryRun) { Write-KitDry "écrire $target (copie de wezterm/wezterm.lua du kit)"; return }
     if (Test-Path -LiteralPath $target) {
         $old = Read-KitTextFile $target
         if ($old -eq $content) { Write-KitInfo "$target : déjà en place."; return }
@@ -500,68 +512,128 @@ function Test-KitSameValue {
     return ((ConvertTo-Json -InputObject $A -Depth 50 -Compress) -ceq (ConvertTo-Json -InputObject $B -Depth 50 -Compress))
 }
 
-# Fusion récursive : les clés du kit gagnent, celles de l'utilisateur restent, et les listes de
-# $script:KitUnionPaths sont réunies (celles de l'utilisateur d'abord, sans doublon).
+# Vrai si la liste à ce chemin est réunie (utilisateur + kit) au lieu d'être remplacée : les
+# permissions, et chaque événement de hooks (hooks.SessionStart, hooks.Notification...).
+function Test-KitUnionPath {
+    param([string]$Path)
+    if ($script:KitUnionPaths -contains $Path) { return $true }
+    return ($Path -match '^hooks\.[^.]+$')
+}
+
+function Test-KitListContain {
+    param($List, $Item)
+    foreach ($j in $List) { if (Test-KitSameValue $Item $j) { return $true } }
+    return $false
+}
+
+# Registre de ce que la fusion change, écrit dans state\kit-origine.json pour pouvoir le défaire :
+#   valeurs : chaque clé remplacée (chemin, existait avant, valeur d'avant, valeur du kit) ;
+#   ajouts  : les entrées que le kit a ajoutées à une liste réunie (jamais celles déjà là) ;
+#   crees   : les objets et listes que le kit a créés (retirés à la désinstallation s'ils sont vides).
+function New-KitRecord {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Fonction pure : rend un objet vide')]
+    param()
+    return [ordered]@{
+        version = 1
+        valeurs = (New-Object System.Collections.ArrayList)
+        ajouts  = (New-Object System.Collections.ArrayList)
+        crees   = (New-Object System.Collections.ArrayList)
+    }
+}
+
+# Fusion récursive : les clés du kit gagnent, celles de l'utilisateur restent, et les listes
+# réunies (Test-KitUnionPath) gardent celles de l'utilisateur d'abord, sans doublon (contenu JSON).
+# Avec -Record, note dans le registre ce qui a été remplacé, ajouté ou créé.
 function Merge-KitSetting {
-    param($User, $Kit, [string]$Path = '')
+    param($User, $Kit, [string]$Path = '', [string[]]$Segments = @(), $Record = $null)
     $result = [ordered]@{}
     foreach ($k in $User.Keys) { $result[$k] = $User[$k] }
     foreach ($k in $Kit.Keys) {
         $kv = $Kit[$k]
         $child = $k
         if ($Path) { $child = "$Path.$k" }
+        $seg = @($Segments) + @($k)
         $has = $result.Contains($k)
-        if ($has -and (Test-KitDictionary $result[$k]) -and (Test-KitDictionary $kv)) {
-            $result[$k] = Merge-KitSetting -User $result[$k] -Kit $kv -Path $child
+        if ((Test-KitDictionary $kv) -and (-not $has -or (Test-KitDictionary $result[$k]))) {
+            $base = [ordered]@{}
+            if ($has) { $base = $result[$k] }
+            elseif ($null -ne $Record) { [void]$Record.crees.Add(@{ chemin = $seg }) }
+            $result[$k] = Merge-KitSetting -User $base -Kit $kv -Path $child -Segments $seg -Record $Record
         }
-        elseif ($has -and ($script:KitUnionPaths -contains $child) -and (Test-KitList $result[$k]) -and (Test-KitList $kv)) {
+        elseif ((Test-KitUnionPath $child) -and (Test-KitList $kv) -and (-not $has -or (Test-KitList $result[$k]))) {
             $list = New-Object System.Collections.ArrayList
-            foreach ($i in $result[$k]) { [void]$list.Add($i) }
+            if ($has) { foreach ($i in $result[$k]) { [void]$list.Add($i) } }
+            elseif ($null -ne $Record) { [void]$Record.crees.Add(@{ chemin = $seg }) }
+            $added = New-Object System.Collections.ArrayList
             foreach ($i in $kv) {
-                $seen = $false
-                foreach ($j in $list) { if (Test-KitSameValue $i $j) { $seen = $true; break } }
-                if (-not $seen) { [void]$list.Add($i) }
+                if (-not (Test-KitListContain $list $i)) { [void]$list.Add($i); [void]$added.Add($i) }
             }
+            if ($null -ne $Record -and $added.Count) { [void]$Record.ajouts.Add([ordered]@{ chemin = $seg; entrees = $added }) }
             $result[$k] = $list
         }
         else {
+            if ($null -ne $Record) {
+                $entry = [ordered]@{ chemin = $seg; existait = $has; kit = $kv }
+                if ($has) { $entry.avant = $result[$k] }
+                [void]$Record.valeurs.Add($entry)
+            }
             $result[$k] = $kv
         }
     }
     return $result
 }
 
-# Inverse de la fusion, pour la désinstallation : retire ce que le kit a posé et que l'utilisateur
-# n'a pas modifié depuis. Les objets vidés disparaissent.
-function Remove-KitSetting {
+# Parent (dictionnaire) du chemin donné, ou $null s'il n'existe plus.
+function Get-KitParent {
+    param($Root, [string[]]$Segments)
+    $node = $Root
+    for ($i = 0; $i -lt $Segments.Count - 1; $i++) {
+        if (-not (Test-KitDictionary $node) -or -not $node.Contains($Segments[$i])) { return $null }
+        $node = $node[$Segments[$i]]
+    }
+    if (Test-KitDictionary $node) { return $node }
+    return $null
+}
+
+# Inverse de la fusion, d'après le registre : rétablit les valeurs d'avant le kit (sauf celles que
+# l'utilisateur a changées depuis), retire seulement les entrées que le kit a ajoutées aux listes,
+# puis les objets et listes créés par le kit et restés vides. Ce qui existait avant reste.
+function Undo-KitSetting {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Fonction pure : rend une copie')]
-    param($User, $Kit, [string]$Path = '')
-    $result = [ordered]@{}
-    foreach ($k in $User.Keys) { $result[$k] = $User[$k] }
-    foreach ($k in $Kit.Keys) {
-        if (-not $result.Contains($k)) { continue }
-        $kv = $Kit[$k]
-        $uv = $result[$k]
-        $child = $k
-        if ($Path) { $child = "$Path.$k" }
-        if ((Test-KitDictionary $uv) -and (Test-KitDictionary $kv)) {
-            $sub = Remove-KitSetting -User $uv -Kit $kv -Path $child
-            if ($sub.Count -eq 0) { $result.Remove($k) } else { $result[$k] = $sub }
-        }
-        elseif (($script:KitUnionPaths -contains $child) -and (Test-KitList $uv) -and (Test-KitList $kv)) {
-            $list = New-Object System.Collections.ArrayList
-            foreach ($i in $uv) {
-                $fromKit = $false
-                foreach ($j in $kv) { if (Test-KitSameValue $i $j) { $fromKit = $true; break } }
-                if (-not $fromKit) { [void]$list.Add($i) }
-            }
-            if ($list.Count -eq 0) { $result.Remove($k) } else { $result[$k] = $list }
-        }
-        elseif (Test-KitSameValue $uv $kv) {
-            $result.Remove($k)
-        }
+    param($User, $Record)
+    $result = ConvertFrom-KitJson (ConvertTo-KitJson $User)
+    foreach ($v in @($Record.valeurs)) {
+        $seg = [string[]]@($v.chemin)
+        $parent = Get-KitParent $result $seg
+        if ($null -eq $parent) { continue }
+        $name = $seg[-1]
+        if (-not $parent.Contains($name) -or -not (Test-KitSameValue $parent[$name] $v.kit)) { continue }
+        if ($v.existait) { $parent[$name] = $v.avant } else { $parent.Remove($name) }
+    }
+    foreach ($a in @($Record.ajouts)) {
+        $seg = [string[]]@($a.chemin)
+        $parent = Get-KitParent $result $seg
+        if ($null -eq $parent -or -not $parent.Contains($seg[-1]) -or -not (Test-KitList $parent[$seg[-1]])) { continue }
+        $list = New-Object System.Collections.ArrayList
+        foreach ($i in $parent[$seg[-1]]) { if (-not (Test-KitListContain @($a.entrees) $i)) { [void]$list.Add($i) } }
+        $parent[$seg[-1]] = $list
+    }
+    # Les plus profonds d'abord : hooks.SessionStart avant hooks.
+    $created = @($Record.crees | Sort-Object { @($_.chemin).Count } -Descending)
+    foreach ($c in $created) {
+        $seg = [string[]]@($c.chemin)
+        $parent = Get-KitParent $result $seg
+        if ($null -eq $parent -or -not $parent.Contains($seg[-1])) { continue }
+        $val = $parent[$seg[-1]]
+        if (((Test-KitDictionary $val) -or (Test-KitList $val)) -and $val.Count -eq 0) { $parent.Remove($seg[-1]) }
     }
     return $result
+}
+
+function Read-KitRecord {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    try { return (ConvertFrom-KitJson (Read-KitTextFile $Path)) } catch { return $null }
 }
 
 # Texte de claude/settings.json avec __KIT__ remplacé par le chemin du kit en slashs avant.
@@ -587,7 +659,14 @@ function Install-KitSetting {
         try { $user = ConvertFrom-KitJson (Read-KitTextFile $target) }
         catch { $broken = $true }
     }
-    $merged = Merge-KitSetting -User $user -Kit $kit
+    # Une mise à jour défait d'abord la fusion précédente (registre state\kit-origine.json), puis
+    # refait la fusion : les valeurs d'origine restent celles d'avant le kit, et une entrée que le
+    # kit a retirée depuis disparaît aussi chez l'utilisateur.
+    $recordPath = Join-KitPath $Context.StateDir 'kit-origine.json'
+    $previous = Read-KitRecord $recordPath
+    if ($null -ne $previous -and -not $broken) { $user = Undo-KitSetting -User $user -Record $previous }
+    $record = New-KitRecord
+    $merged = Merge-KitSetting -User $user -Kit $kit -Record $record
     if ($Context.DryRun) {
         $kitKeys = @($kit.Keys) -join ', '
         Write-KitDry "fusionner dans $target les clés du kit : $kitKeys"
@@ -607,8 +686,9 @@ function Install-KitSetting {
     }
     if ($broken) { Write-KitWarn "ton settings.json n'était pas du JSON valide : il est sauvegardé ci-dessus et remplacé par les réglages du kit." }
     Write-KitTextFile $target (ConvertTo-KitJson $merged)
-    # Ce que le kit a posé, pour pouvoir le retirer à la désinstallation.
+    # Ce que le kit a posé et ce qu'il a remplacé, pour pouvoir le défaire à la désinstallation.
     Write-KitTextFile (Join-KitPath $Context.StateDir 'kit-settings.json') (ConvertTo-KitJson $kit)
+    Write-KitTextFile $recordPath (ConvertTo-KitJson $record)
     Write-KitInfo "Réglages fusionnés dans $target."
 }
 
@@ -815,7 +895,7 @@ function Invoke-ClaudeKitInstall {
         }
         $src = Copy-KitFile $ctx
         Enable-KitScript $ctx
-        Install-KitWezTermConfig $ctx
+        Install-KitWezTermConfig $ctx $src
         Install-KitSetting $ctx $src
         Install-KitClaudeFile $ctx $src
         if (-not $ctx.SkipTools) { Install-KitPythonPackage $ctx $src }

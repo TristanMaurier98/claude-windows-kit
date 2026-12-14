@@ -3,6 +3,10 @@
     Résumé compact (quelques Ko de JSON) de l'usage de Claude et du poste de travail.
 
 .DESCRIPTION
+    Écrit scan.json après chaque section (export, desktop, dossiers, logiciels) : si le scan est
+    coupé, le fichier garde ce qui est déjà fini (scan.complete = false).
+    Ne lit jamais un fichier OneDrive non téléchargé (attributs Offline, RecallOnOpen,
+    RecallOnDataAccess) : l'ouvrir lancerait son téléchargement.
     Lit, sans rien modifier :
       (a) l'export claude.ai (ZIP ou dossier) : conversations, période, titres, longueurs,
           pièces jointes par type, mots-clés, thèmes, demandes récurrentes, projets ;
@@ -13,8 +17,17 @@
     Compatible Windows PowerShell 5.1 et PowerShell 7, sans dépendance.
 
 .PARAMETER Export
-    Chemin de l'export claude.ai : fichier .zip ou dossier dézippé. Vide : cherche le plus récent
-    ZIP d'export dans Téléchargements (60 derniers jours). « none » : ignore l'export.
+    Chemin de l'export claude.ai : fichier .zip ou dossier dézippé. « auto » (ou absent) : cherche le
+    plus récent ZIP d'export dans Téléchargements (60 derniers jours). « none » : ignore l'export.
+    Ne passe jamais une chaîne vide : Windows PowerShell 5.1 la supprime de la ligne de commande
+    d'un programme externe (powershell.exe -File), et -Export prendrait l'argument suivant.
+
+.PARAMETER MaxExportMb
+    Au-delà de cette taille, conversations.json n'est pas chargé en entier : seules les
+    SampleConversations premières conversations sont lues, en flux (échantillon signalé).
+
+.PARAMETER ExportSeconds
+    Durée maximale de l'analyse de l'export ; au-delà, le résumé porte sur ce qui a été lu.
 
 .PARAMETER Out
     Fichier JSON produit. Par défaut %USERPROFILE%\.claude-kit\state\scan.json.
@@ -28,6 +41,7 @@
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scan.ps1 -Export "$HOME\Downloads\data-2026-12-01.zip"
 #>
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'Paramètres lus par les fonctions et blocs du script (portée du script)')]
 [CmdletBinding()]
 param(
     [string]$Export = '',
@@ -37,7 +51,10 @@ param(
     [int]$RecentDays = 180,
     [int]$MaxFiles = 300000,
     [int]$MaxSeconds = 120,
-    [int]$MaxKb = 16
+    [int]$MaxKb = 16,
+    [double]$MaxExportMb = 150,
+    [int]$SampleConversations = 2000,
+    [int]$ExportSeconds = 150
 )
 
 $ErrorActionPreference = 'Stop'
@@ -113,6 +130,46 @@ function Hide-HomePath([string]$Path) {
     return $Path
 }
 
+# Fichier OneDrive « à la demande » pas présent sur le disque : l'ouvrir le téléchargerait.
+# FILE_ATTRIBUTE_OFFLINE 0x1000, RECALL_ON_OPEN 0x40000, RECALL_ON_DATA_ACCESS 0x400000.
+function Test-CloudOnly($Item) {
+    if ($null -eq $Item) { return $false }
+    $a = [int64]$Item.Attributes
+    return (($a -band (0x1000 -bor 0x40000 -bor 0x400000)) -ne 0)
+}
+
+# Arguments d'un serveur MCP : options suivies d'un secret, identifiants dans une URL, chemins.
+$script:SecretFlag = '(?i)^--?(p|pw|pwd|pass|key|auth|bearer|authorization|credentials?|[\w\-]*(password|passwd|secret|token|api[-_]?key|apikey))$'
+$script:KnownProgram = '(?i)^[\w.\-]+\.(exe|cmd|bat|com|ps1|psm1|py|pyw|js|mjs|cjs|ts|jar|sh|rb|php|pl|dll)$'
+
+function Test-SecretFlag([string]$Value) {
+    return ($Value -match $script:SecretFlag)
+}
+
+# Un chemin absolu devient <chemin>, ou <chemin>\programme.ext s'il finit par un exécutable ou un
+# script connu (le reste peut nommer un client : C:\Clients\<nom>\...).
+function Get-ReducedPath([string]$Path) {
+    $leaf = @($Path -split '[\\/]' | Where-Object { $_ }) | Select-Object -Last 1
+    if ($leaf -and $leaf -match $script:KnownProgram) { return '<chemin>\' + $leaf }
+    return '<chemin>'
+}
+
+function Protect-McpArg([string]$Value) {
+    if ([string]::IsNullOrEmpty($Value)) { return $Value }
+    $v = $Value
+    # --password=valeur, --token=valeur...
+    $m = [regex]::Match($v, '^(--?[\w\-]+)=')
+    if ($m.Success -and (Test-SecretFlag $m.Groups[1].Value)) { return $m.Groups[1].Value + '=<masqué>' }
+    # schéma://utilisateur:motdepasse@ et schéma://utilisateur@
+    $v = [regex]::Replace($v, '(?i)\b([a-z][a-z0-9+.\-]*://)[^/\s@]+@', '$1<masqué>@')
+    # utilisateur@hôte sans point (localhost, serveur interne) : l'email n'est pas reconnu ailleurs.
+    $v = [regex]::Replace($v, '(?<![\w.+\-])[\w.+\-]+@(?=[\w\-]+([:/\s]|$))', '<masqué>@')
+    # Argument entier = chemin absolu (espaces permis), sinon chemins absolus inclus.
+    if ($v -match '^([A-Za-z]:[\\/]|\\\\|/[^/\s]+/|~[\\/]|%\w+%)') { return (Get-ReducedPath $v) }
+    $v = [regex]::Replace($v, '(?i)(?<![\w])([a-z]:[\\/]|\\\\)[^\s"''<>|;,]*', { param($x) Get-ReducedPath $x.Value })
+    return $v
+}
+
 function Get-Top($Counter, [int]$N) {
     $list = New-Object System.Collections.Generic.List[object]
     $sorted = $Counter.GetEnumerator() | Sort-Object -Property @{Expression = { $_.Value }; Descending = $true }, @{Expression = { $_.Key }; Descending = $false } | Select-Object -First $N
@@ -166,12 +223,83 @@ $script:Themes = [ordered]@{
 
 # ---------------------------------------------------------------- (a) export claude.ai
 
+function Find-ZipEntry($Zip, [string]$FileName) {
+    foreach ($e in $Zip.Entries) { if ($e.Name -ieq $FileName) { return $e } }
+    return $null
+}
+
 function Read-ZipEntryText($Zip, [string]$FileName) {
-    $entry = $null
-    foreach ($e in $Zip.Entries) { if ($e.Name -ieq $FileName) { $entry = $e; break } }
+    $entry = Find-ZipEntry $Zip $FileName
     if ($null -eq $entry) { return $null }
     $sr = New-Object System.IO.StreamReader($entry.Open(), [System.Text.Encoding]::UTF8)
     try { return $sr.ReadToEnd() } finally { $sr.Dispose() }
+}
+
+# Lit en flux les MaxItems premiers éléments d'un tableau JSON de premier niveau, sans charger le
+# reste : rend @{ text = '[...]' ; items = n ; complete = fin du tableau atteinte }. Avance par
+# IndexOfAny sur des blocs de 64 Ko (rapide même sous Windows PowerShell 5.1).
+function Read-JsonArrayHead([System.IO.TextReader]$Reader, [int]$MaxItems, [double]$Seconds, [int]$BufferSize = 65536) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $buf = New-Object char[] $BufferSize
+    $items = New-Object System.Collections.Generic.List[string]
+    $sb = New-Object System.Text.StringBuilder
+    $structural = [char[]]@('"', '{', '}', '[', ']')
+    $inString = [char[]]@('"', '\')
+    $started = $false; $depth = 0; $inStr = $false; $pendingEsc = $false; $complete = $false; $done = $false
+    while (-not $done) {
+        if ($sw.Elapsed.TotalSeconds -gt $Seconds) { break }
+        $n = $Reader.Read($buf, 0, $buf.Length)
+        if ($n -le 0) { break }
+        $s = New-Object string($buf, 0, $n)
+        $i = 0
+        while ($i -lt $n -and -not $done) {
+            if (-not $started) {
+                $idx = $s.IndexOf('[', $i)
+                if ($idx -lt 0) { $i = $n; continue }
+                $started = $true; $i = $idx + 1; continue
+            }
+            if ($depth -eq 0) {
+                $c = $s[$i]
+                if ($c -eq ']') { $complete = $true; $done = $true }
+                elseif ($c -eq '{' -or $c -eq '[') { [void]$sb.Append($c); $depth = 1 }
+                $i++
+                continue
+            }
+            if ($pendingEsc) { [void]$sb.Append($s[$i]); $pendingEsc = $false; $i++; continue }
+            if ($inStr) {
+                $idx = $s.IndexOfAny($inString, $i)
+                if ($idx -lt 0) { [void]$sb.Append($s, $i, $n - $i); $i = $n; continue }
+                [void]$sb.Append($s, $i, $idx - $i + 1)
+                if ($s[$idx] -eq '\') { $pendingEsc = $true } else { $inStr = $false }
+                $i = $idx + 1
+                continue
+            }
+            $idx = $s.IndexOfAny($structural, $i)
+            if ($idx -lt 0) { [void]$sb.Append($s, $i, $n - $i); $i = $n; continue }
+            [void]$sb.Append($s, $i, $idx - $i + 1)
+            $c = $s[$idx]
+            if ($c -eq '"') { $inStr = $true }
+            elseif ($c -eq '{' -or $c -eq '[') { $depth++ }
+            else {
+                $depth--
+                if ($depth -eq 0) {
+                    $items.Add($sb.ToString()); [void]$sb.Clear()
+                    if ($items.Count -ge $MaxItems) { $done = $true }
+                }
+            }
+            $i = $idx + 1
+        }
+    }
+    return @{ text = '[' + ($items -join ',') + ']'; items = $items.Count; complete = $complete }
+}
+
+# Texte de conversations.json ; au-delà de MaxExportMb, seulement les premières conversations.
+function Read-ConversationText([System.IO.TextReader]$Reader, [long]$Size, $Result) {
+    if ($Size -le [long]($MaxExportMb * 1MB)) { return $Reader.ReadToEnd() }
+    $h = Read-JsonArrayHead $Reader $SampleConversations $ExportSeconds
+    $Result.sampled = [ordered]@{ file_mb = [math]::Round($Size / 1MB); read = $h.items; complete = $h.complete }
+    Add-Note ('conversations.json fait {0} Mo (plus de {1}) : seules les {2} premières conversations sont analysées (échantillon).' -f [math]::Round($Size / 1MB), $MaxExportMb, $h.items)
+    return $h.text
 }
 
 function Open-ZipRead([string]$Path) {
@@ -199,20 +327,29 @@ function Find-ExportAuto([string[]]$Roots) {
                 Where-Object { $_.LastWriteTime -gt (Get-Date).AddDays(-60) }
         }
     }
+    # Un ZIP OneDrive non téléchargé n'est pas ouvert (métadonnées seulement).
+    $cloud = @($cands | Where-Object { Test-CloudOnly $_ })
+    if ($cloud.Count) { Add-Note ('{0} ZIP OneDrive non téléchargé(s) ignoré(s) : clic droit, « Toujours conserver sur cet appareil » pour les inclure.' -f $cloud.Count) }
+    $cands = @($cands | Where-Object { -not (Test-CloudOnly $_) })
     foreach ($f in ($cands | Sort-Object LastWriteTime -Descending | Select-Object -First 15)) {
         if (Test-ZipIsExport $f.FullName) { return $f.FullName }
     }
     return $null
 }
 
-# Rend @{ conv = texte ; proj = texte ; mem = texte } depuis un ZIP ou un dossier.
-function Read-ExportFile([string]$Path) {
+# Rend @{ conv = texte ; proj = texte ; mem = texte } depuis un ZIP ou un dossier. $Result reçoit
+# la mention d'échantillon si conversations.json dépasse MaxExportMb.
+function Read-ExportFile([string]$Path, $Result) {
     $r = @{ conv = $null; proj = $null; mem = $null; files = @() }
     if (Test-Path -LiteralPath $Path -PathType Leaf) {
         $z = Open-ZipRead $Path
         try {
             $r.files = @($z.Entries | ForEach-Object { $_.Name } | Where-Object { $_ -like '*.json' })
-            $r.conv = Read-ZipEntryText $z 'conversations.json'
+            $entry = Find-ZipEntry $z 'conversations.json'
+            if ($entry) {
+                $sr = New-Object System.IO.StreamReader($entry.Open(), [System.Text.Encoding]::UTF8)
+                try { $r.conv = Read-ConversationText $sr $entry.Length $Result } finally { $sr.Dispose() }
+            }
             $r.proj = Read-ZipEntryText $z 'projects.json'
             $r.mem = Read-ZipEntryText $z 'memories.json'
         } finally { $z.Dispose() }
@@ -222,7 +359,14 @@ function Read-ExportFile([string]$Path) {
         $r.files = @($all | ForEach-Object { $_.Name })
         foreach ($pair in @(@('conv', 'conversations.json'), @('proj', 'projects.json'), @('mem', 'memories.json'))) {
             $f = $all | Where-Object { $_.Name -ieq $pair[1] } | Select-Object -First 1
-            if ($f) { $r[$pair[0]] = [IO.File]::ReadAllText($f.FullName, [System.Text.Encoding]::UTF8) }
+            if (-not $f) { continue }
+            if (Test-CloudOnly $f) { Add-Note ($pair[1] + ' : fichier OneDrive non téléchargé, non lu.'); continue }
+            if ($pair[0] -eq 'conv') {
+                $sr = New-Object System.IO.StreamReader($f.FullName, [System.Text.Encoding]::UTF8)
+                try { $r.conv = Read-ConversationText $sr $f.Length $Result } finally { $sr.Dispose() }
+            } else {
+                $r[$pair[0]] = [IO.File]::ReadAllText($f.FullName, [System.Text.Encoding]::UTF8)
+            }
         }
     }
     return $r
@@ -284,13 +428,18 @@ function Get-ExportSummary([string]$Path, [string[]]$Roots) {
     $res = [ordered]@{ found = $false }
     if ($Path -ieq 'none') { $res.reason = 'ignoré'; return $res }
     $source = $Path
-    if ([string]::IsNullOrEmpty($Path)) {
+    if ([string]::IsNullOrEmpty($Path) -or $Path -ieq 'auto') {
         $source = Find-ExportAuto $Roots
         if (-not $source) { $res.reason = 'aucun export trouvé (Téléchargements, 60 jours)'; return $res }
     }
     if (-not (Test-Path -LiteralPath $source)) { $res.reason = 'chemin introuvable'; return $res }
     $res.source = Split-Path -Leaf $source
-    try { $files = Read-ExportFile $source } catch { $res.reason = 'lecture impossible : ' + $_.Exception.Message; return $res }
+    if (Test-CloudOnly (Get-Item -LiteralPath $source -Force)) {
+        $res.reason = 'fichier OneDrive non téléchargé : clic droit, « Toujours conserver sur cet appareil », puis relance'
+        return $res
+    }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    try { $files = Read-ExportFile $source $res } catch { $res.reason = 'lecture impossible : ' + $_.Exception.Message; return $res }
     $res.files = $files.files
     if (-not $files.conv) { $res.reason = 'conversations.json absent'; return $res }
 
@@ -310,6 +459,11 @@ function Get-ExportSummary([string]$Path, [string[]]$Roots) {
 
     foreach ($c in $convs) {
         if ($null -eq $c) { continue }
+        if ($sw.Elapsed.TotalSeconds -gt $ExportSeconds) {
+            $res.truncated = $true
+            Add-Note ('analyse de l''export arrêtée après {0} s : {1} conversations lues sur {2}.' -f $ExportSeconds, $items.Count, $convs.Count)
+            break
+        }
         $created = ConvertTo-Date (Get-Prop $c 'created_at')
         $updated = ConvertTo-Date (Get-Prop $c 'updated_at')
         if (-not $updated) { $updated = $created }
@@ -496,11 +650,15 @@ function Get-DesktopSummary([string]$Dir) {
                     $prevKey = $false
                     foreach ($a in @(Get-Prop $s 'args')) {
                         if ($null -eq $a) { continue }
-                        $av = [string]$a
-                        if ($prevKey -or (Test-SecretLike $av)) { $args0.Add('<masqué>') }
-                        else { $args0.Add((Protect-Text (Hide-HomePath $av) 80)) }
-                        $prevKey = ($av -match '(?i)^--?(api[-_]?key|token|secret|password|key|auth)')
                         if ($args0.Count -ge 6) { $args0.Add('...'); break }
+                        $av = [string]$a
+                        $pv = Protect-McpArg $av
+                        if ($prevKey) { $args0.Add('<masqué>') }
+                        elseif (Test-SecretFlag $av) { $args0.Add($av) }  # le nom de l'option, pas sa valeur
+                        elseif ($pv -match '^--?[\w\-]+=<masqué>$') { $args0.Add($pv) }
+                        elseif (Test-SecretLike $av) { $args0.Add('<masqué>') }
+                        else { $args0.Add((Protect-Text $pv 80)) }
+                        $prevKey = Test-SecretFlag $av
                     }
                     $envKeys = @()
                     $envObj = Get-Prop $s 'env'
@@ -509,7 +667,7 @@ function Get-DesktopSummary([string]$Dir) {
                     $host0 = $null
                     if ($url) { try { $host0 = ([uri]$url).Host } catch { $host0 = '<url>' } }
                     $cmdName = $null
-                    if ($cmd) { $cmdName = [IO.Path]::GetFileName($cmd) }
+                    if ($cmd) { $cmdName = @($cmd -split '[\\/]')[-1] }
                     $servers.Add([ordered]@{
                             name     = $p.Name
                             command  = $cmdName
@@ -717,40 +875,62 @@ if (-not $Out) { $Out = Join-Path (Get-HomeDir) '.claude-kit\state\scan.json' }
 $Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
 if ($WorkRoots.Count -eq 0) { $WorkRoots = Get-DefaultRoot }
 
+# Tests : charge les fonctions sans lancer le scan.
+if ($env:CLAUDE_KIT_SCAN_NOMAIN -eq '1') { return }
+
 $summary = [ordered]@{
     scan       = [ordered]@{
-        version = 1
-        date    = (Get-Date).ToString('yyyy-MM-dd HH:mm', $script:Inv)
-        ps      = $PSVersionTable.PSVersion.ToString()
+        version  = 1
+        date     = (Get-Date).ToString('yyyy-MM-dd HH:mm', $script:Inv)
+        ps       = $PSVersionTable.PSVersion.ToString()
+        complete = $false
     }
 }
-try { $summary.export = Get-ExportSummary $Export $WorkRoots } catch { $summary.export = [ordered]@{ found = $false; reason = 'erreur : ' + $_.Exception.Message } }
-try { $summary.desktop = Get-DesktopSummary $DesktopConfigDir } catch { $summary.desktop = [ordered]@{ found = $false; reason = 'erreur : ' + $_.Exception.Message } }
-try { $summary.folders = Get-FolderSummary $WorkRoots $RecentDays $MaxFiles $MaxSeconds } catch { $summary.folders = [ordered]@{ reason = 'erreur : ' + $_.Exception.Message } }
-try { $summary.software = Get-SoftwareSummary } catch { $summary.software = [ordered]@{ reason = 'erreur : ' + $_.Exception.Message } }
-$summary.notes = $script:Notes.ToArray()
 
-# Respecte le plafond de taille en raccourcissant les listes les moins utiles d'abord.
-$json = ConvertTo-Json -InputObject $summary -Depth 8 -Compress
-$cuts = @(
-    @('export', 'bigrams', 10), @('export', 'recent_titles', 20), @('export', 'first_requests', 12),
-    @('export', 'keywords', 25), @('folders', 'by_ext', 15), @('folders', 'templates', 6),
-    @('export', 'per_month', 12), @('export', 'recent_titles', 10), @('export', 'first_requests', 6),
-    @('export', 'projects', 8), @('desktop', 'extensions', 10))
-foreach ($cut in $cuts) {
-    if ([System.Text.Encoding]::UTF8.GetByteCount($json) -le $MaxKb * 1024) { break }
-    $sec = $summary[$cut[0]]
-    if ($sec -is [System.Collections.IDictionary] -and $sec.Contains($cut[1])) {
-        $arr = @($sec[$cut[1]])
-        if ($arr.Count -gt $cut[2]) {
-            if ($cut[1] -eq 'per_month') { $sec[$cut[1]] = @($arr | Select-Object -Last $cut[2]) }
-            else { $sec[$cut[1]] = @($arr | Select-Object -First $cut[2]) }
+# Écrit scan.json sous le plafond de taille, en raccourcissant les listes les moins utiles d'abord.
+function Write-Summary($Summary) {
+    $Summary.notes = $script:Notes.ToArray()
+    $json = ConvertTo-Json -InputObject $Summary -Depth 8 -Compress
+    $cuts = @(
+        @('export', 'bigrams', 10), @('export', 'recent_titles', 20), @('export', 'first_requests', 12),
+        @('export', 'keywords', 25), @('folders', 'by_ext', 15), @('folders', 'templates', 6),
+        @('export', 'per_month', 12), @('export', 'recent_titles', 10), @('export', 'first_requests', 6),
+        @('export', 'projects', 8), @('desktop', 'extensions', 10))
+    foreach ($cut in $cuts) {
+        if ([System.Text.Encoding]::UTF8.GetByteCount($json) -le $MaxKb * 1024) { break }
+        $sec = $Summary[$cut[0]]
+        if ($sec -is [System.Collections.IDictionary] -and $sec.Contains($cut[1])) {
+            $arr = @($sec[$cut[1]])
+            if ($arr.Count -gt $cut[2]) {
+                if ($cut[1] -eq 'per_month') { $sec[$cut[1]] = @($arr | Select-Object -Last $cut[2]) }
+                else { $sec[$cut[1]] = @($arr | Select-Object -First $cut[2]) }
+            }
         }
+        $json = ConvertTo-Json -InputObject $Summary -Depth 8 -Compress
     }
-    $json = ConvertTo-Json -InputObject $summary -Depth 8 -Compress
+    $dir = Split-Path -Parent $Out
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    # Fichier temporaire puis remplacement : une coupure pendant l'écriture laisse l'ancien intact.
+    $tmp = $Out + '.tmp'
+    [IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+    if (Test-Path -LiteralPath $Out) { Remove-Item -LiteralPath $Out -Force }
+    Move-Item -LiteralPath $tmp -Destination $Out
+    return [System.Text.Encoding]::UTF8.GetByteCount($json)
 }
 
-$dir = Split-Path -Parent $Out
-if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-[IO.File]::WriteAllText($Out, $json, (New-Object System.Text.UTF8Encoding($false)))
-Write-Output ('Résumé écrit : {0} ({1} Ko)' -f $Out, [math]::Round([System.Text.Encoding]::UTF8.GetByteCount($json) / 1024, 1))
+# Chaque section est écrite dès qu'elle est finie : un scan coupé garde l'acquis.
+$sections = [ordered]@{
+    export   = { Get-ExportSummary $Export $WorkRoots }
+    desktop  = { Get-DesktopSummary $DesktopConfigDir }
+    folders  = { Get-FolderSummary $WorkRoots $RecentDays $MaxFiles $MaxSeconds }
+    software = { Get-SoftwareSummary }
+}
+$size = 0
+foreach ($name in @($sections.Keys)) {
+    try { $summary[$name] = & $sections[$name] }
+    catch { $summary[$name] = [ordered]@{ found = $false; reason = 'erreur : ' + $_.Exception.Message } }
+    if ($name -eq 'software') { $summary.scan.complete = $true }
+    $size = Write-Summary $summary
+    Write-Output ('Section {0} finie (scan.json écrit).' -f $name)
+}
+Write-Output ('Résumé écrit : {0} ({1} Ko)' -f $Out, [math]::Round($size / 1024, 1))

@@ -200,3 +200,113 @@ Describe 'scan.ps1 : plafond de taille' {
         (Get-Content -LiteralPath $o4 -Raw | ConvertFrom-Json).export.conversations | Should -Be 400
     }
 }
+
+Describe 'scan.ps1 : arguments MCP sans identifiant ni chemin client' {
+    BeforeAll {
+        $desk = Join-Path $script:Root 'AppData-fuite/Claude'
+        New-Item -ItemType Directory -Path $desk -Force | Out-Null
+        $cfg = [ordered]@{
+            mcpServers = [ordered]@{
+                base    = [ordered]@{ command = 'npx'; args = @('-y', '@modelcontextprotocol/server-postgres', 'postgresql://admin:S3cr3tPass@localhost:5432/clients') }
+                fichier = [ordered]@{ command = 'C:\Program Files\nodejs\node.exe'; args = @('C:\Clients\Durand\outils\serveur.js', 'C:\Clients\Durand\Données', '--root=C:\Clients\Durand\x') }
+                options = [ordered]@{ command = 'outil.exe'; args = @('--password', 'motdepasse1', '-p', 'pw2', '--token=jeton3') }
+                hote    = [ordered]@{ command = 'ssh'; args = @('dupont@serveurinterne', 'redis://default@cache:6379', '--db-password', 'pw4') }
+            }
+        }
+        [IO.File]::WriteAllText((Join-Path $desk 'claude_desktop_config.json'), (ConvertTo-Json $cfg -Depth 6), [Text.Encoding]::UTF8)
+        $o = Join-Path $script:Root 'out/scan-fuite.json'
+        & $script:Scan -Export 'none' -Out $o -DesktopConfigDir $desk -WorkRoots @($script:Docs) | Out-Null
+        $script:LeakRaw = [IO.File]::ReadAllText($o, [Text.Encoding]::UTF8)
+        $script:LeakJ = $script:LeakRaw | ConvertFrom-Json
+    }
+    It 'masque les identifiants d URL, y compris user@hôte sans point' {
+        foreach ($s in @('admin', 'S3cr3tPass', 'dupont', 'default@')) { $script:LeakRaw | Should -Not -Match ([regex]::Escape($s)) }
+        $base = @($script:LeakJ.desktop.mcp_servers) | Where-Object { $_.name -eq 'base' }
+        $base.args[2] | Should -Be 'postgresql://<masqué>@localhost:5432/clients'
+    }
+    It 'masque la valeur après --password, -p, --token=, --db-password' {
+        foreach ($s in @('motdepasse1', 'pw2', 'jeton3', 'pw4')) { $script:LeakRaw | Should -Not -Match $s }
+        $opt = @($script:LeakJ.desktop.mcp_servers) | Where-Object { $_.name -eq 'options' }
+        @($opt.args) | Should -Be @('--password', '<masqué>', '-p', '<masqué>', '--token=<masqué>')
+        $hote = @($script:LeakJ.desktop.mcp_servers) | Where-Object { $_.name -eq 'hote' }
+        @($hote.args) | Should -Be @('<masqué>@serveurinterne', 'redis://<masqué>@cache:6379', '--db-password', '<masqué>')
+    }
+    It 'réduit les chemins absolus, en gardant seulement le nom d un script connu' {
+        $script:LeakRaw | Should -Not -Match 'Durand'
+        $f = @($script:LeakJ.desktop.mcp_servers) | Where-Object { $_.name -eq 'fichier' }
+        @($f.args) | Should -Be @('<chemin>\serveur.js', '<chemin>', '--root=<chemin>')
+        $f.command | Should -Be 'node.exe'
+    }
+}
+
+Describe 'scan.ps1 : fonctions (chargées sans lancer le scan)' {
+    BeforeAll {
+        $env:CLAUDE_KIT_SCAN_NOMAIN = '1'
+        try { . $script:Scan -Out (Join-Path $script:Root 'out/inutile.json') -WorkRoots @($script:Docs) }
+        finally { $env:CLAUDE_KIT_SCAN_NOMAIN = $null }
+        $ErrorActionPreference = 'Continue'
+    }
+    It 'reconnaît un fichier OneDrive non local par ses attributs' {
+        Test-CloudOnly ([pscustomobject]@{ Attributes = [IO.FileAttributes]::Archive }) | Should -BeFalse
+        Test-CloudOnly ([pscustomobject]@{ Attributes = 0x1000 }) | Should -BeTrue
+        Test-CloudOnly ([pscustomobject]@{ Attributes = 0x40000 }) | Should -BeTrue
+        Test-CloudOnly ([pscustomobject]@{ Attributes = (0x400000 -bor 0x20) }) | Should -BeTrue
+    }
+    It 'n ouvre pas un ZIP OneDrive non local en cherchant l export' {
+        $dl = Join-Path $script:Root 'dl'
+        New-Item -ItemType Directory -Path $dl -Force | Out-Null
+        Copy-Item -LiteralPath $script:Zip -Destination (Join-Path $dl 'export.zip')
+        Find-ExportAuto @($dl) | Should -Match 'export\.zip$'
+        Mock Test-CloudOnly { $true }
+        Mock Test-ZipIsExport { $true }
+        Find-ExportAuto @($dl) | Should -BeNullOrEmpty
+        Should -Invoke Test-ZipIsExport -Times 0
+    }
+    It 'lit en flux les premiers éléments d un tableau JSON, chaînes piégées comprises' {
+        $json = '[ {"a":"x]}\\\"{[","b":[1,{"c":2}]}, {"name":"deux \\"} ,{"n":3}, {"n":4}]'
+        foreach ($size in @(1, 2, 3, 7, 65536)) {
+            $h = Read-JsonArrayHead (New-Object IO.StringReader($json)) 2 60 $size
+            $h.items | Should -Be 2
+            $h.complete | Should -BeFalse
+            $o = $h.text | ConvertFrom-Json
+            $o[0].a | Should -Be 'x]}\"{['
+            $o[1].name | Should -Be 'deux \'
+            $all = Read-JsonArrayHead (New-Object IO.StringReader($json)) 100 60 $size
+            $all.items | Should -Be 4
+            $all.complete | Should -BeTrue
+        }
+    }
+}
+
+Describe 'scan.ps1 : gros export, sentinelles et écriture partielle' {
+    It 'échantillonne conversations.json au-delà de MaxExportMb, avec une note claire' {
+        $o = Join-Path $script:Root 'out/scan-echantillon.json'
+        & $script:Scan -Export $script:Zip -Out $o -DesktopConfigDir $script:Desk -WorkRoots @($script:Docs) -MaxExportMb 0.001 -SampleConversations 2 | Out-Null
+        $j = Get-Content -LiteralPath $o -Raw | ConvertFrom-Json
+        $j.export.conversations | Should -Be 2
+        $j.export.sampled.read | Should -Be 2
+        ($j.notes -join ' ') | Should -Match 'échantillon'
+    }
+    It 'accepte -Export auto et -Export none passés à un processus séparé (jamais de chaîne vide)' {
+        $pwsh = (Get-Process -Id $PID).Path
+        $fakeHome = Join-Path $script:Root 'home-auto'
+        New-Item -ItemType Directory -Path (Join-Path $fakeHome 'Downloads') -Force | Out-Null
+        $saved = $env:USERPROFILE
+        $env:USERPROFILE = $fakeHome
+        try {
+            foreach ($case in @(@('auto', 'aucun export trouvé'), @('none', 'ignoré'))) {
+                $o = Join-Path $script:Root ('out/scan-' + $case[0] + '.json')
+                & $pwsh -NoProfile -File $script:Scan -Export $case[0] -Out $o -DesktopConfigDir $script:Desk -WorkRoots $script:Docs | Out-Null
+                $LASTEXITCODE | Should -Be 0
+                (Get-Content -LiteralPath $o -Raw | ConvertFrom-Json).export.reason | Should -Match $case[1]
+            }
+        } finally { $env:USERPROFILE = $saved }
+    }
+    It 'écrit scan.json après chaque section, et le marque complet à la fin' {
+        $o = Join-Path $script:Root 'out/scan-partiel.json'
+        $lines = @(& $script:Scan -Export 'none' -Out $o -DesktopConfigDir $script:Desk -WorkRoots @($script:Docs))
+        @($lines | Where-Object { $_ -match '^Section (\w+) finie' } | ForEach-Object { ($_ -split ' ')[1] }) | Should -Be @('export', 'desktop', 'folders', 'software')
+        (Get-Content -LiteralPath $o -Raw | ConvertFrom-Json).scan.complete | Should -BeTrue
+        Join-Path $script:Root 'out/scan-partiel.json.tmp' | Should -Not -Exist
+    }
+}
