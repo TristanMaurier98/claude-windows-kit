@@ -1,0 +1,13 @@
+# Plugins Claude Code installés par le kit (lignes « marketplace <owner/repo> » puis « plugin <nom@marketplace> »).
+#
+# document-skills (dépôt anthropics/skills, marketplace « anthropic-agent-skills ») : skills
+# officiels d'Anthropic pour lire et modifier xlsx, docx, pptx et pdf. Coût au démarrage : les
+# 4 descriptions (environ 3 000 caractères, soit ~800 jetons ; mesure exacte : claude plugin details document-skills).
+# Le skill du kit restitution-pptx garde la storyline et la charte ; celui-ci sert à lire,
+# modifier finement ou convertir des documents existants. À désactiver si /audit-tokens le
+# juge inutile : claude plugin disable document-skills@anthropic-agent-skills
+#
+# Vérifié le 2026-12-14 : https://raw.githubusercontent.com/anthropics/skills/main/.claude-plugin/marketplace.json
+# (« name »: « anthropic-agent-skills », plugin « document-skills » : skills/xlsx, docx, pptx, pdf).
+marketplace anthropics/skills
+plugin document-skills@anthropic-agent-skills

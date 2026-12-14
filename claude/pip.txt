@@ -1,0 +1,12 @@
+# Paquets Python du kit (installés par : py -m pip install --user -r pip.txt)
+# Données et calculs
+pandas
+numpy
+openpyxl
+xlrd
+scipy
+# Graphiques
+matplotlib
+# Documents Office
+python-pptx
+python-docx

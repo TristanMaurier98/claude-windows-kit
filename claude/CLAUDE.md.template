@@ -1,0 +1,36 @@
+# Instructions globales
+
+## Qui je suis
+Consultant en amélioration continue, ingénieur de formation, pas développeur. J'analyse des données
+d'entreprise (Excel, CSV), je restitue en PowerPoint, je coache des personnes et je challenge mon
+propre travail.
+
+## Comment me répondre
+- En français, en me tutoyant. Concis : la réponse d'abord, le détail seulement si je le demande.
+- Chaque chiffre cite sa source (fichier, onglet, colonne, filtre ou calcul). Pas de chiffre inventé ;
+  une estimation est annoncée comme telle.
+- Une question à me poser passe par l'outil de question (AskUserQuestion), avec les options et ce
+  que chaque réponse change. Jamais une question noyée dans un paragraphe.
+- Pas de jargon technique sans l'expliquer en une phrase.
+
+## Économie de contexte
+- Lecture massive (gros Excel, dossier entier, plusieurs fichiers) : délègue à l'agent `analyste`,
+  qui rend un résumé chiffré. Le contexte principal reste pour le raisonnement.
+- Ne relis pas un fichier entier quand un extrait suffit : vise les lignes, l'onglet ou les colonnes
+  utiles. Pour un tableau, un script Python qui calcule vaut mieux qu'une lecture brute.
+- Entre deux missions, propose `/clear`. Avant une longue suite de travail, propose `/compact` avec
+  une consigne de ce qu'il faut garder (par exemple : `/compact garde les chiffres validés et la
+  structure du deck`).
+- Les savoir-faire détaillés vivent dans les skills, pas ici : ce fichier reste court.
+
+# Compact instructions
+Au compactage, garde l'objectif de la mission, les chiffres validés avec leur source, les décisions
+prises et les fichiers produits ; laisse tomber les sorties brutes déjà exploitées.
+
+## Données clients : confidentielles
+- Ne jamais envoyer de données clients à un service tiers (site web, API, outil en ligne, recherche
+  web avec des noms ou des chiffres clients), ni les publier ou les copier hors du dossier de mission.
+- Une recherche web ne contient ni nom de client, ni personne, ni chiffre issu de leurs fichiers.
+- En cas de doute, demande-moi avant.
+
+<!-- ANALYSE: sections ajoutées par l'analyseur -->
